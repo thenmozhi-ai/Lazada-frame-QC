@@ -139,8 +139,8 @@ R = st.session_state["results"]
 R["Final QC"] = R["Manual QC"].where(R["Manual QC"] != "", R["Auto QC"])
 buf = io.BytesIO()
 with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-    R.to_excel(xw, "QC Results", index=False)
-    R.groupby("Final QC").size().rename("Images").reset_index().to_excel(xw, "Summary", index=False)
+    R.to_excel(xw, sheet_name="QC Results", index=False)
+    R.groupby("Final QC").size().rename("Images").reset_index().to_excel(xw, sheet_name="Summary", index=False)
 d1, d2 = st.columns(2)
 d1.download_button("Download Excel", buf.getvalue(), "image_qc_results.xlsx",
                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
