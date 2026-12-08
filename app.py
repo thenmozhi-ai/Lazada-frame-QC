@@ -1,147 +1,275 @@
-import io
+import io, re
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse, unquote
 
 import pandas as pd
+import requests
 import streamlit as st
-
-import qc_core as qc
+from PIL import Image
 
 st.set_page_config(page_title="Marketplace Image QC", layout="wide")
-st.title("Marketplace Image QC (Lazada / Shopee)")
-st.caption("Upload the Lazada export, pull image URLs by SKU, auto-check each image, then review and export.")
+st.title("Marketplace Image QC (Lazada / Shopee / TikTok)")
 
-# ---------------- sidebar: rules ----------------
+MPS = ["Lazada", "Shopee", "TikTok"]
+
+# ---------------------------------------------------------------- helpers
+def read_any(f, sheet=None):
+    if f is None:
+        return None
+    if f.name.lower().endswith(".csv"):
+        return pd.read_csv(f, dtype=str).fillna("")
+    return pd.read_excel(f, sheet_name=sheet or 0, dtype=str).fillna("")
+
+def find_col(cols, *keys):
+    for k in keys:
+        for c in cols:
+            if k in re.sub(r"[^a-z0-9]", "", str(c).lower()):
+                return c
+    return None
+
+def image_cols(cols):
+    return [c for c in cols if "image" in str(c).lower() or "img" in str(c).lower() or "photo" in str(c).lower()]
+
+def fname(url):
+    return unquote(urlparse(url).path.split("/")[-1]).lower()
+
+def stem(name):
+    return re.sub(r"\.(jpg|jpeg|png|webp|gif)$", "", name.lower().strip())
+
+@st.cache_data(show_spinner=False)
+def fetch(url):
+    try:
+        r = requests.get(url, timeout=15)
+        r.raise_for_status()
+        return Image.open(io.BytesIO(r.content)).convert("RGBA")
+    except Exception:
+        return None
+
+def dhash(img, n=16):
+    g = img.convert("L").resize((n + 1, n))
+    px = list(g.getdata())
+    bits = 0
+    for y in range(n):
+        for x in range(n):
+            bits = (bits << 1) | (px[y * (n + 1) + x] > px[y * (n + 1) + x + 1])
+    return bits
+
+def ham(a, b):
+    return bin(a ^ b).count("1")
+
+def frame_score(img, frame):
+    """Mean abs diff (0-255) between image and frame, only where the frame is
+    drawn (alpha mask). Opaque frame -> compare the outer border band."""
+    S = 256
+    im = img.convert("RGB").resize((S, S))
+    fr = frame.resize((S, S))
+    alpha = fr.getchannel("A")
+    if alpha.getextrema()[0] > 250:  # opaque: use border band only
+        m = Image.new("L", (S, S), 0)
+        b = int(S * 0.08)
+        m.paste(255, (0, 0, S, b)); m.paste(255, (0, S - b, S, S))
+        m.paste(255, (0, 0, b, S)); m.paste(255, (S - b, 0, S, S))
+    else:
+        m = alpha.point(lambda v: 255 if v > 30 else 0)
+    a, f, mk = im.getdata(), fr.convert("RGB").getdata(), list(m.getdata())
+    tot = cnt = 0
+    for p, q, k in zip(a, f, mk):
+        if k:
+            tot += sum(abs(p[i] - q[i]) for i in range(3)) / 3
+            cnt += 1
+    return tot / cnt if cnt else 255.0
+
+def label_slot(col):
+    c = str(col).lower()
+    if "variant" in c or "sku" in c: return "SKU variant image"
+    if "media" in c: return "Media center main image"
+    if "main" in c or "cover" in c: return "Main image"
+    m = re.search(r"(\d+)", c)
+    return f"Image {m.group(1)}" if m else str(col)
+
+def to_long(df, mp, sku_col, pid_col, img_cols):
+    rows = []
+    for _, r in df.iterrows():
+        for c in img_cols:
+            u = str(r[c]).strip()
+            if u.startswith("http"):
+                rows.append(dict(Marketplace=mp, PID=r[pid_col] if pid_col else "",
+                                 SellerSKU=str(r[sku_col]).strip(), Slot=label_slot(c),
+                                 Column=c, URL=u, File=fname(u)))
+    return pd.DataFrame(rows)
+
+# ---------------------------------------------------------------- sidebar
 with st.sidebar:
     st.header("QC rules")
-    platform = st.selectbox("Preset", list(qc.PRESETS))
-    p = qc.PRESETS[platform]
-    min_px = st.number_input("Min size (px, shortest side)", 100, 3000, p["min_px"], 50)
-    fill = st.slider("Min product fill of frame", 0.2, 1.0, float(p["fill"]), 0.05)
-    white_thr = st.slider("White threshold (0-255)", 200, 255, 240)
-    st.divider()
-    st.subheader("Frame check (optional)")
-    frame_file = st.file_uploader("Frame overlay PNG (with transparency)", type=["png"])
-    frame_tol = st.slider("Frame match tolerance", 5, 60, 25,
-                          help="Mean colour difference allowed where the frame should be.")
-    st.divider()
-    workers = st.slider("Parallel downloads", 1, 16, 8)
+    frame_file = st.file_uploader("Sample frame (PNG with transparency best)", type=["png", "jpg", "jpeg", "webp"])
+    frame_tol = st.slider("Frame max difference (0-255, lower = stricter)", 5, 80, 30)
+    min_size = st.number_input("Min size (px, shortest side)", value=550, step=10)
+    hash_tol = st.slider("Same-image tolerance (hash distance, 0 = identical)", 0, 60, 20)
+    workers = st.slider("Download threads", 2, 32, 12)
 
-rules = {"min_px": min_px, "fill": fill, "white_thr": white_thr, "frame_tol": frame_tol}
-frame_png = frame_file.getvalue() if frame_file else None
+tab_master, tab_files, tab_run, tab_res = st.tabs(
+    ["1. Media master", "2. Marketplace files", "3. Run QC", "4. Results"])
 
-# ---------------- step 1: upload ----------------
-st.header("1. Upload files")
-c1, c2 = st.columns(2)
-export_file = c1.file_uploader("Lazada export (.xlsx, sheet 'template')", type=["xlsx"])
-media_file = c2.file_uploader("Media-data CSV (optional, SKU -> image URL)", type=["csv"])
+# ---------------------------------------------------------------- tab 1
+with tab_master:
+    st.subheader("Media data master (image checking master)")
+    st.caption("Upload the master with Seller SKU and the image file name(s). "
+               "Marketplace image file names are matched to it per SellerSKU.")
+    mf = st.file_uploader("Master file (.xlsx / .csv)", type=["xlsx", "csv"], key="master")
+    master = read_any(mf)
+    m_sku = m_files = None
+    if master is not None:
+        cols = list(master.columns)
+        m_sku = st.selectbox("Seller SKU column", cols, index=cols.index(find_col(cols, "sellersku", "sku")) if find_col(cols, "sellersku", "sku") in cols else 0)
+        guess = [c for c in cols if re.search(r"file|image|img|name|url", str(c), re.I) and c != m_sku]
+        m_files = st.multiselect("File name / image columns", cols, default=guess)
+        st.dataframe(master.head(20), use_container_width=True)
 
-if not export_file:
-    st.info("Upload the Lazada export to start.")
-    st.stop()
+# ---------------------------------------------------------------- tab 2
+with tab_files:
+    cfg = {}
+    c1, c2, c3 = st.columns(3)
+    for col, mp, kinds in zip((c1, c2, c3), MPS, (["xlsx"], ["xlsx", "csv", "zip"], ["xlsx", "csv"])):
+        with col:
+            st.subheader(mp)
+            kinds = [k for k in kinds if k != "zip"]
+            f = st.file_uploader(f"{mp} export", type=kinds, key=mp)
+            sheet = None
+            if f is not None and f.name.lower().endswith("xlsx"):
+                names = pd.ExcelFile(f).sheet_names
+                sheet = st.selectbox(f"{mp} sheet", names,
+                                     index=names.index("template") if "template" in names else 0, key=mp + "s")
+                f.seek(0)
+            df = read_any(f, sheet) if f is not None else None
+            if df is not None:
+                cols = list(df.columns)
+                sku = st.selectbox("SellerSKU column", cols, key=mp + "k",
+                                   index=cols.index(find_col(cols, "sellersku", "sku")) if find_col(cols, "sellersku", "sku") in cols else 0)
+                pid = st.selectbox("PID column", ["(none)"] + cols, key=mp + "p",
+                                   index=(["(none)"] + cols).index(find_col(cols, "productid", "itemid", "pid")) if find_col(cols, "productid", "itemid", "pid") in cols else 0)
+                imgs = st.multiselect("Image columns", cols, default=image_cols(cols), key=mp + "i")
+                cfg[mp] = to_long(df, mp, sku, None if pid == "(none)" else pid, imgs)
+                st.success(f"{len(cfg[mp])} image links, {cfg[mp]['SellerSKU'].nunique() if len(cfg[mp]) else 0} SKUs")
 
-df = qc.load_export(export_file)
-st.write(f"Loaded **{len(df):,}** products.")
+# ---------------------------------------------------------------- tab 3
+with tab_run:
+    if not cfg:
+        st.info("Upload at least one marketplace export in tab 2.")
+    elif st.button("Run QC", type="primary"):
+        long = pd.concat(cfg.values(), ignore_index=True)
+        frame = Image.open(frame_file).convert("RGBA") if frame_file else None
+        urls = long["URL"].unique().tolist()
+        prog = st.progress(0.0, text="Downloading and analysing images...")
 
-# ---------------- step 2: choose columns ----------------
-st.header("2. Choose what to check")
-id_defaults = [c for c in ["Product ID", "Product Name", "status", "SellerSKU"] if c in df.columns]
-id_cols = st.multiselect("Identifier columns to keep", df.columns.tolist(), default=id_defaults)
+        def work(u):
+            im = fetch(u)
+            if im is None:
+                return u, None
+            return u, dict(w=im.width, h=im.height, hash=dhash(im),
+                           fscore=frame_score(im, frame) if frame else None)
 
-if media_file:
-    media = pd.read_csv(media_file, dtype=str)
-    m1, m2, m3 = st.columns(3)
-    sku_df = m1.selectbox("SKU column in export", df.columns,
-                          index=list(df.columns).index("SellerSKU") if "SellerSKU" in df.columns else 0)
-    sku_m = m2.selectbox("SKU column in media CSV", media.columns)
-    url_m = m3.selectbox("Image URL column in media CSV", media.columns,
-                         index=min(1, len(media.columns) - 1))
-    df = qc.attach_media(df, media, sku_df, sku_m, url_m)
-    st.caption("Image URLs matched by SKU (first match wins, like VLOOKUP).")
+        info = {}
+        with ThreadPoolExecutor(workers) as ex:
+            for i, (u, d) in enumerate(ex.map(work, urls), 1):
+                info[u] = d
+                prog.progress(i / len(urls))
+        prog.empty()
 
-img_cols_all = qc.image_columns(df) + (["Variation Image"] if "Variation Image" in df.columns else [])
-img_cols = st.multiselect("Image columns to check", img_cols_all, default=img_cols_all[:1])
+        def get(u, k):
+            d = info.get(u)
+            return d[k] if d else None
 
-if "status" in df.columns:
-    statuses = sorted(df["status"].dropna().unique())
-    pick = st.multiselect("Only listings with status", statuses, default=[s for s in statuses if s == "active"] or statuses)
-    df = df[df["status"].isin(pick)]
+        long["Width"] = long.URL.map(lambda u: get(u, "w"))
+        long["Height"] = long.URL.map(lambda u: get(u, "h"))
+        long["Loaded"] = long.URL.map(lambda u: info.get(u) is not None)
+        long["SizeOK"] = long.apply(lambda r: r.Loaded and min(r.Width, r.Height) >= min_size, axis=1)
+        if frame is not None:
+            long["FrameDiff"] = long.URL.map(lambda u: get(u, "fscore"))
+            long["FrameOK"] = long.FrameDiff.map(lambda v: v is not None and v <= frame_tol)
+        else:
+            long["FrameOK"] = None
 
-long = qc.to_long(df, img_cols, id_cols) if img_cols else pd.DataFrame()
-st.write(f"**{len(long):,}** images ({long['Image URL'].nunique() if len(long) else 0:,} unique URLs) to check.")
-limit = st.number_input("Limit (0 = all) - use a small number to test first", 0, 100000, 0)
-if limit:
-    long = long.head(limit)
+        # cross-marketplace: is each image present (visually) in the other marketplaces for the same SellerSKU?
+        hashes = {}
+        for _, r in long[long.Loaded].iterrows():
+            hashes.setdefault((r.SellerSKU, r.Marketplace), []).append(get(r.URL, "hash"))
+        present = {mp: [] for mp in MPS}
+        for _, r in long.iterrows():
+            h = get(r.URL, "hash")
+            for mp in MPS:
+                if mp not in cfg:
+                    present[mp].append(None)
+                elif mp == r.Marketplace:
+                    present[mp].append(True)
+                elif h is None:
+                    present[mp].append(False)
+                else:
+                    present[mp].append(any(ham(h, x) <= hash_tol for x in hashes.get((r.SellerSKU, mp), [])))
+        for mp in MPS:
+            long[f"In {mp}"] = present[mp]
 
-# ---------------- step 3: run ----------------
-st.header("3. Run checks")
-if st.button("Run QC", type="primary", disabled=long.empty):
-    bar = st.progress(0.0, text="Downloading and checking images...")
-    res = qc.run_checks(long["Image URL"].tolist(), rules, frame_png, workers, lambda f: bar.progress(f))
-    bar.empty()
-    out = long.merge(res, on="Image URL", how="left")
-    out["Manual QC"] = ""
-    st.session_state["results"] = out
+        # master file-name match per SellerSKU
+        if master is not None and m_sku and m_files:
+            exp = {}
+            for _, r in master.iterrows():
+                for c in m_files:
+                    v = str(r[c]).strip()
+                    if v:
+                        exp.setdefault(str(r[m_sku]).strip(), set()).add(stem(fname(v) if v.startswith("http") else v))
+            long["InMaster"] = long.apply(lambda r: stem(r.File) in exp.get(r.SellerSKU, set()), axis=1)
+            long["SKUInMaster"] = long.SellerSKU.isin(exp.keys())
+        st.session_state["res"] = long
+        st.session_state["master_exp"] = exp if master is not None and m_sku and m_files else None
+        st.success("Done. Open the Results tab.")
 
-if "results" not in st.session_state:
-    st.stop()
+# ---------------------------------------------------------------- tab 4
+with tab_res:
+    res = st.session_state.get("res")
+    if res is None:
+        st.info("Run QC first.")
+    else:
+        other = [f"In {m}" for m in MPS if f"In {m}" in res and res[f"In {m}"].notna().any()]
+        checks = ["Loaded", "SizeOK"] + (["FrameOK"] if res.FrameOK.notna().any() else []) + other \
+                 + (["InMaster"] if "InMaster" in res else [])
+        res["PASS"] = res[checks].fillna(True).all(axis=1)
 
-R = st.session_state["results"]
-R["Final QC"] = R["Manual QC"].where(R["Manual QC"] != "", R["Auto QC"])
+        a, b, c = st.columns(3)
+        a.metric("Images checked", len(res))
+        b.metric("Pass", int(res.PASS.sum()))
+        c.metric("Fail", int((~res.PASS).sum()))
 
-# ---------------- step 4: review ----------------
-st.header("4. Review")
-m = st.columns(4)
-m[0].metric("Checked", len(R))
-m[1].metric("Pass", int((R["Final QC"] == "PASS").sum()))
-m[2].metric("Fail", int((R["Final QC"] == "FAIL").sum()))
-m[3].metric("Error", int((R["Final QC"] == "ERROR").sum()))
+        st.subheader("Per product (PID / SellerSKU)")
+        grp = res.groupby(["SellerSKU", "Marketplace"]).agg(
+            PID=("PID", "first"), Images=("URL", "count"), Failed=("PASS", lambda s: int((~s).sum()))).reset_index()
+        st.dataframe(grp, use_container_width=True)
 
-f1, f2 = st.columns([1, 3])
-view_f = f1.selectbox("Show", ["FAIL", "ERROR", "PASS", "All"])
-reasons = sorted({r.strip() for s in R["Fail reasons"].fillna("") for r in s.split(",") if r.strip()})
-reason_f = f2.multiselect("Fail reason contains", reasons)
-V = R if view_f == "All" else R[R["Auto QC"] == view_f]
-for r_ in reason_f:
-    V = V[V["Fail reasons"].fillna("").str.contains(r_)]
+        st.subheader("Image detail")
+        f1, f2, f3 = st.columns(3)
+        mpf = f1.multiselect("Marketplace", MPS, default=[m for m in MPS if m in cfg])
+        slotf = f2.multiselect("Slot", sorted(res.Slot.unique()))
+        onlyfail = f3.checkbox("Only failures", True)
+        v = res[res.Marketplace.isin(mpf)]
+        if slotf: v = v[v.Slot.isin(slotf)]
+        if onlyfail: v = v[~v.PASS]
+        st.dataframe(v.drop(columns=["Column"]), use_container_width=True,
+                     column_config={"URL": st.column_config.LinkColumn("URL")})
 
-tab_t, tab_g = st.tabs(["Table", "Gallery"])
-with tab_t:
-    page_size = 25
-    pages = max(1, -(-len(V) // page_size))
-    page = st.number_input("Page", 1, pages, 1)
-    P = V.iloc[(page - 1) * page_size: page * page_size]
-    show = ["Image URL"] + id_cols + ["Image Slot", "Width", "Height", "Fill %", "White bg %",
-                                      "Auto QC", "Fail reasons", "Manual QC"]
-    show = [c for c in dict.fromkeys(show) if c in P.columns]
-    edited = st.data_editor(
-        P[show], key=f"ed_{view_f}_{page}_{'|'.join(reason_f)}", hide_index=False,
-        disabled=[c for c in show if c != "Manual QC"],
-        column_config={
-            "Image URL": st.column_config.ImageColumn("Preview", width="small"),
-            "Manual QC": st.column_config.SelectboxColumn("Manual QC", options=["", "PASS", "FAIL"]),
-        },
-        row_height=90,
-    )
-    st.session_state["results"].loc[edited.index, "Manual QC"] = edited["Manual QC"]
-    st.caption(f"{len(V):,} rows in this view. Set Manual QC to override the automatic result.")
-with tab_g:
-    G = V.head(40)
-    cols = st.columns(5)
-    for i, (_, r) in enumerate(G.iterrows()):
-        with cols[i % 5]:
-            st.image(r["Image URL"], use_container_width=True)
-            st.caption(f"{r.get('SellerSKU', '')} | {r['Auto QC']}  \n{r.get('Fail reasons') or ''}")
-    if len(V) > 40:
-        st.caption(f"Showing first 40 of {len(V):,}. Use the filters above.")
+        if st.checkbox("Preview first 24 images of this view"):
+            cols = st.columns(6)
+            for i, (_, r) in enumerate(v.head(24).iterrows()):
+                cols[i % 6].image(r.URL, caption=f"{r.Marketplace} | {r.SellerSKU} | {r.Slot}")
 
-# ---------------- step 5: export ----------------
-st.header("5. Export")
-R = st.session_state["results"]
-R["Final QC"] = R["Manual QC"].where(R["Manual QC"] != "", R["Auto QC"])
-buf = io.BytesIO()
-with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-    R.to_excel(xw, sheet_name="QC Results", index=False)
-    R.groupby("Final QC").size().rename("Images").reset_index().to_excel(xw, sheet_name="Summary", index=False)
-d1, d2 = st.columns(2)
-d1.download_button("Download Excel", buf.getvalue(), "image_qc_results.xlsx",
-                   "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-d2.download_button("Download CSV", R.to_csv(index=False).encode("utf-8-sig"), "image_qc_results.csv", "text/csv")
+        # SKUs in master missing from marketplaces
+        exp = st.session_state.get("master_exp")
+        if exp:
+            miss = [(s, mp) for s in exp for mp in cfg if s not in set(res[res.Marketplace == mp].SellerSKU)]
+            if miss:
+                st.subheader("Master SellerSKUs missing in a marketplace")
+                st.dataframe(pd.DataFrame(miss, columns=["SellerSKU", "Marketplace"]), use_container_width=True)
+
+        buf = io.BytesIO()
+        with pd.ExcelWriter(buf, engine="openpyxl") as w:
+            res.to_excel(w, "All images", index=False)
+            res[~res.PASS].to_excel(w, "Failures", index=False)
+            grp.to_excel(w, "By product", index=False)
+        st.download_button("Export to Excel", buf.getvalue(), "image_qc_results.xlsx")
