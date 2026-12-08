@@ -111,6 +111,8 @@ with st.sidebar:
     min_size = st.number_input("Min size (px, shortest side)", value=550, step=10)
     hash_tol = st.slider("Same-image tolerance (hash distance, 0 = identical)", 0, 60, 20)
     workers = st.slider("Download threads", 2, 32, 12)
+    frame_rule = st.radio("Frame found in marketplace report when...",
+                          ["Any image has frame", "Main image has frame", "All images have frame"])
 
 tab_master, tab_files, tab_run, tab_res = st.tabs(
     ["1. Media master", "2. Marketplace files", "3. Run QC", "4. Results"])
@@ -119,7 +121,8 @@ tab_master, tab_files, tab_run, tab_res = st.tabs(
 with tab_master:
     st.subheader("Media data master (image checking master)")
     st.caption("Upload the master with Seller SKU and the image file name(s). "
-               "Marketplace image file names are matched to it per SellerSKU.")
+               "Include the image URL columns so the frame can be verified on master images; "
+               "file names are also matched per SellerSKU.")
     mf = st.file_uploader("Master file (.xlsx / .csv)", type=["xlsx", "csv"], key="master")
     master = read_any(mf)
     m_sku = m_files = None
@@ -135,21 +138,12 @@ with tab_master:
 # ---------------------------------------------------------------- tab 2
 with tab_files:
     cfg = {}
-    c1, c2, c3 = st.columns(3)
-    for col, mp, kinds in zip((c1, c2, c3), MPS, (["xlsx"], ["xlsx", "csv", "zip"], ["xlsx", "csv"])):
+    for col, mp in zip(st.columns(3), MPS):
         with col:
             st.subheader(mp)
-            kinds = [k for k in kinds if k != "zip"]
-            f = st.file_uploader(f"{mp} export", type=kinds, key=mp)
-            sheet = None
-            if f is not None and f.name.lower().endswith("xlsx"):
-                names = pd.ExcelFile(f).sheet_names
-                sheet = st.selectbox(f"{mp} sheet", names,
-                                     index=names.index("template") if "template" in names else 0, key=mp + "s")
-                f.seek(0)
-            st.markdown("**Sales info file** (SellerSKU -> Product ID)")
+            parts, pidmap = [], {}
+            st.markdown("**Sales info / Stock & Price report** (SellerSKU, Product ID, image URLs)")
             si = st.file_uploader(f"{mp} sales info", type=["xlsx", "csv"], key=mp + "si")
-            pidmap = {}
             if si is not None:
                 ssheet = None
                 if si.name.lower().endswith("xlsx"):
@@ -160,33 +154,43 @@ with tab_files:
                 scols = list(sdf.columns)
                 gs = find_col(scols, "sellersku", "sku")
                 gp = find_col(scols, "productid", "itemid", "pid")
-                s_sku = st.selectbox("Sales info SellerSKU column", scols, key=mp + "sisk", index=scols.index(gs) if gs in scols else 0)
-                s_pid = st.selectbox("Sales info Product ID column", scols, key=mp + "sipd", index=scols.index(gp) if gp in scols else 0)
+                s_sku = st.selectbox("SellerSKU column", scols, key=mp + "sisk", index=scols.index(gs) if gs in scols else 0)
+                s_pid = st.selectbox("Product ID column", scols, key=mp + "sipd", index=scols.index(gp) if gp in scols else 0)
+                s_imgs = st.multiselect("Image URL columns", scols, default=image_cols(scols), key=mp + "sii")
                 for k, v in zip(sdf[s_sku].astype(str).str.strip(), sdf[s_pid].astype(str).str.strip()):
                     if k and v and k not in pidmap:
                         pidmap[k] = v
-                st.success(f"{len(pidmap)} SellerSKU -> PID pairs")
-            df = read_any(f, sheet) if f is not None else None
-            if df is not None:
+                st.caption(f"{len(pidmap)} SellerSKU -> PID pairs")
+                parts.append(to_long(sdf, mp, s_sku, s_pid, s_imgs))
+            st.markdown("**Image export** (optional, extra image URLs)")
+            f = st.file_uploader(f"{mp} export", type=["xlsx", "csv"], key=mp)
+            if f is not None:
+                sheet = None
+                if f.name.lower().endswith("xlsx"):
+                    names = pd.ExcelFile(f).sheet_names
+                    sheet = st.selectbox(f"{mp} sheet", names,
+                                         index=names.index("template") if "template" in names else 0, key=mp + "s")
+                    f.seek(0)
+                df = read_any(f, sheet)
                 cols = list(df.columns)
-                sku = st.selectbox("SellerSKU column", cols, key=mp + "k",
+                sku = st.selectbox("SellerSKU column ", cols, key=mp + "k",
                                    index=cols.index(find_col(cols, "sellersku", "sku")) if find_col(cols, "sellersku", "sku") in cols else 0)
-                pid = st.selectbox("PID column", ["(none)"] + cols, key=mp + "p",
+                pid = st.selectbox("PID column ", ["(none)"] + cols, key=mp + "p",
                                    index=(["(none)"] + cols).index(find_col(cols, "productid", "itemid", "pid")) if find_col(cols, "productid", "itemid", "pid") in cols else 0)
-                imgs = st.multiselect("Image columns", cols, default=image_cols(cols), key=mp + "i")
-                cfg[mp] = to_long(df, mp, sku, None if pid == "(none)" else pid, imgs, pidmap)
-                nopid = int((cfg[mp].PID == "").sum()) if len(cfg[mp]) else 0
-                if nopid: st.warning(f"{nopid} image rows have no Product ID (SellerSKU not in sales info)")
-                if cfg[mp].empty:
+                imgs = st.multiselect("Image columns ", cols, default=image_cols(cols), key=mp + "i")
+                parts.append(to_long(df, mp, sku, None if pid == "(none)" else pid, imgs, pidmap))
+            if parts:
+                d = pd.concat(parts, ignore_index=True)
+                d = d[d.SellerSKU != ""].drop_duplicates(["SellerSKU", "URL"])
+                cfg[mp] = d
+                if d.empty:
                     st.error("No image URLs found (values must start with http:// or https://). "
-                             "Check the image columns, or the sheet/header row. "
-                             "Note: TikTok 'batchedit' files usually have price/stock only, no image URLs.")
-                    if imgs:
-                        st.caption("Sample values in selected image columns:")
-                        st.write(df[imgs].replace("", pd.NA).stack().head(5).tolist())
-                    else:
-                        st.caption("No image columns selected.")
-                st.success(f"{len(cfg[mp])} image links, {cfg[mp]['SellerSKU'].nunique() if len(cfg[mp]) else 0} SKUs")
+                             "Check the image columns / sheet. TikTok 'batchedit' files usually have no image URLs.")
+                else:
+                    st.success(f"{len(d)} image links, {d.SellerSKU.nunique()} SKUs")
+                    nopid = int((d.PID == "").sum())
+                    if nopid:
+                        st.warning(f"{nopid} image rows have no Product ID")
 
 # ---------------------------------------------------------------- tab 3
 with tab_run:
@@ -198,7 +202,19 @@ with tab_run:
             st.error("No image URLs were found in any marketplace file. Go to tab 2 and check the image columns.")
             st.stop()
         frame = Image.open(frame_file).convert("RGBA") if frame_file else None
-        urls = long["URL"].unique().tolist()
+        mrows = []
+        if master is not None and m_sku and m_files:
+            for _, r in master.iterrows():
+                k = str(r[m_sku]).strip()
+                for c in m_files:
+                    v = str(r[c]).strip()
+                    if v.startswith("//"):
+                        v = "https:" + v
+                    if v.startswith("http"):
+                        mrows.append((k, v))
+        mlong = pd.DataFrame(mrows, columns=["SellerSKU", "URL"])
+        msk = set(master[m_sku].astype(str).str.strip()) if master is not None and m_sku else set()
+        urls = list(set(long["URL"]) | set(mlong["URL"]))
         prog = st.progress(0.0, text="Downloading and analysing images...")
 
         def work(u):
@@ -258,6 +274,35 @@ with tab_run:
                         exp.setdefault(str(r[m_sku]).strip(), set()).add(stem(fname(v) if v.startswith("http") else v))
             long["InMaster"] = long.apply(lambda r: stem(r.File) in exp.get(r.SellerSKU, set()), axis=1)
             long["SKUInMaster"] = long.SellerSKU.isin(exp.keys())
+        status = None
+        if frame is not None:
+            ok = lambda u: get(u, "fscore") is not None and get(u, "fscore") <= frame_tol
+            mframe = mlong.assign(F=mlong.URL.map(ok)).groupby("SellerSKU").F.any().to_dict()
+            srows = []
+            for (mp, sku), g in long.groupby(["Marketplace", "SellerSKU"], sort=False):
+                if frame_rule.startswith("Main"):
+                    sub = g[g.Slot == "Main image"]
+                    sub = g.iloc[:1] if sub.empty else sub
+                    rep = bool(sub.FrameOK.any())
+                elif frame_rule.startswith("All"):
+                    rep = bool(g.FrameOK.all())
+                else:
+                    rep = bool(g.FrameOK.any())
+                if sku not in msk:
+                    mf, cm = None, "Not available in master"
+                elif sku not in mframe:
+                    mf, cm = None, "Master has no image"
+                else:
+                    mf = bool(mframe[sku])
+                    if mf and rep: cm = "All good"
+                    elif mf and not rep: cm = "Frame not updated in marketplace"
+                    elif rep: cm = "Frame in marketplace but not in master"
+                    else: cm = "No frame in master or marketplace"
+                srows.append(dict(Marketplace=mp, PID=g.PID.iloc[0], SellerSKU=sku, Images=len(g),
+                                  ImagesWithFrame=int(g.FrameOK.sum()), MarketplaceFrame=rep,
+                                  MasterFrame=mf, Comment=cm))
+            status = pd.DataFrame(srows)
+        st.session_state["status"] = status
         st.session_state["res"] = long
         st.session_state["master_pid"] = ({str(r[m_sku]).strip(): str(r[m_pid]).strip() for _, r in master.iterrows()}
                                           if master is not None and m_sku and m_pid != "(none)" else {})
@@ -279,6 +324,16 @@ with tab_res:
         a.metric("Images checked", len(res))
         b.metric("Pass", int(res.PASS.sum()))
         c.metric("Fail", int((~res.PASS).sum()))
+
+        stt = st.session_state.get("status")
+        if stt is None:
+            st.info("Upload a sample frame in the sidebar and re-run to get the frame status.")
+        else:
+            st.subheader("Frame status (PID-wise)")
+            st.write(stt.Comment.value_counts().rename("SKUs").to_frame())
+            opts = sorted(stt.Comment.unique())
+            fil = st.multiselect("Show comments", opts, default=opts)
+            st.dataframe(stt[stt.Comment.isin(fil)], use_container_width=True)
 
         st.subheader("Per product (PID / SellerSKU)")
         grp = res.groupby(["SellerSKU", "Marketplace"]).agg(
@@ -331,4 +386,6 @@ with tab_res:
             res[~res.PASS].to_excel(w, sheet_name="Failures", index=False)
             grp.to_excel(w, sheet_name="By product", index=False)
             cmp.to_excel(w, sheet_name="SKU-PID compare", index=False)
+            if stt is not None:
+                stt.to_excel(w, sheet_name="Frame status", index=False)
         st.download_button("Export to Excel", buf.getvalue(), "image_qc_results.xlsx")
