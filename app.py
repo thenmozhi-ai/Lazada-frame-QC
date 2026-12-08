@@ -45,9 +45,12 @@ def fetch(url):
     except Exception:
         return None
 
+def _px(img):
+    return getattr(img, "get_flattened_data", img.getdata)()
+
 def dhash(img, n=16):
     g = img.convert("L").resize((n + 1, n))
-    px = list(g.getdata())
+    px = list(_px(g))
     bits = 0
     for y in range(n):
         for x in range(n):
@@ -71,7 +74,7 @@ def frame_score(img, frame):
         m.paste(255, (0, 0, b, S)); m.paste(255, (S - b, 0, S, S))
     else:
         m = alpha.point(lambda v: 255 if v > 30 else 0)
-    a, f, mk = im.getdata(), fr.convert("RGB").getdata(), list(m.getdata())
+    a, f, mk = _px(im), _px(fr.convert("RGB")), list(_px(m))
     tot = cnt = 0
     for p, q, k in zip(a, f, mk):
         if k:
@@ -133,7 +136,7 @@ with tab_master:
         guess = [c for c in cols if re.search(r"file|image|img|name|url", str(c), re.I) and c != m_sku]
         m_files = st.multiselect("File name / image columns", cols, default=guess)
         m_pid = st.selectbox("Product ID column (optional)", ["(none)"] + cols)
-        st.dataframe(master.head(20), use_container_width=True)
+        st.dataframe(master.head(20))
 
 # ---------------------------------------------------------------- tab 2
 with tab_files:
@@ -333,12 +336,12 @@ with tab_res:
             st.write(stt.Comment.value_counts().rename("SKUs").to_frame())
             opts = sorted(stt.Comment.unique())
             fil = st.multiselect("Show comments", opts, default=opts)
-            st.dataframe(stt[stt.Comment.isin(fil)], use_container_width=True)
+            st.dataframe(stt[stt.Comment.isin(fil)])
 
         st.subheader("Per product (PID / SellerSKU)")
         grp = res.groupby(["SellerSKU", "Marketplace"]).agg(
             PID=("PID", "first"), Images=("URL", "count"), Failed=("PASS", lambda s: int((~s).sum()))).reset_index()
-        st.dataframe(grp, use_container_width=True)
+        st.dataframe(grp)
 
         st.subheader("Compare by SellerSKU -> Product ID (Master vs Lazada / Shopee / TikTok)")
         cmp = pd.DataFrame({"SellerSKU": sorted(res.SellerSKU.unique())})
@@ -354,7 +357,7 @@ with tab_res:
             cmp[f"{mp} failed"] = cmp.SellerSKU.map(sub.groupby("SellerSKU").PASS.apply(lambda x: int((~x).sum()))).fillna(0).astype(int)
         pidcols = [c for c in cmp.columns if c.endswith("PID")]
         cmp["PID mismatch"] = cmp[pidcols].apply(lambda r: len({v for v in r if isinstance(v, str) and v}) > 1, axis=1)
-        st.dataframe(cmp, use_container_width=True)
+        st.dataframe(cmp)
 
         st.subheader("Image detail")
         f1, f2, f3 = st.columns(3)
@@ -364,7 +367,7 @@ with tab_res:
         v = res[res.Marketplace.isin(mpf)]
         if slotf: v = v[v.Slot.isin(slotf)]
         if onlyfail: v = v[~v.PASS]
-        st.dataframe(v.drop(columns=["Column"]), use_container_width=True,
+        st.dataframe(v.drop(columns=["Column"]),
                      column_config={"URL": st.column_config.LinkColumn("URL")})
 
         if st.checkbox("Preview first 24 images of this view"):
@@ -378,7 +381,7 @@ with tab_res:
             miss = [(s, mp) for s in exp for mp in cfg if s not in set(res[res.Marketplace == mp].SellerSKU)]
             if miss:
                 st.subheader("Master SellerSKUs missing in a marketplace")
-                st.dataframe(pd.DataFrame(miss, columns=["SellerSKU", "Marketplace"]), use_container_width=True)
+                st.dataframe(pd.DataFrame(miss, columns=["SellerSKU", "Marketplace"]))
 
         buf = io.BytesIO()
         with pd.ExcelWriter(buf, engine="openpyxl") as w:
