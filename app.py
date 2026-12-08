@@ -93,13 +93,15 @@ def to_long(df, mp, sku_col, pid_col, img_cols, pidmap=None):
     for _, r in df.iterrows():
         for c in img_cols:
             u = str(r[c]).strip()
+            if u.startswith("//"):
+                u = "https:" + u
             if u.startswith("http"):
                 sku = str(r[sku_col]).strip()
                 pid = pidmap.get(sku) or (str(r[pid_col]).strip() if pid_col else "")
                 rows.append(dict(Marketplace=mp, PID=pid,
                                  SellerSKU=sku, Slot=label_slot(c),
                                  Column=c, URL=u, File=fname(u)))
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=["Marketplace", "PID", "SellerSKU", "Slot", "Column", "URL", "File"])
 
 # ---------------------------------------------------------------- sidebar
 with st.sidebar:
@@ -175,6 +177,15 @@ with tab_files:
                 cfg[mp] = to_long(df, mp, sku, None if pid == "(none)" else pid, imgs, pidmap)
                 nopid = int((cfg[mp].PID == "").sum()) if len(cfg[mp]) else 0
                 if nopid: st.warning(f"{nopid} image rows have no Product ID (SellerSKU not in sales info)")
+                if cfg[mp].empty:
+                    st.error("No image URLs found (values must start with http:// or https://). "
+                             "Check the image columns, or the sheet/header row. "
+                             "Note: TikTok 'batchedit' files usually have price/stock only, no image URLs.")
+                    if imgs:
+                        st.caption("Sample values in selected image columns:")
+                        st.write(df[imgs].replace("", pd.NA).stack().head(5).tolist())
+                    else:
+                        st.caption("No image columns selected.")
                 st.success(f"{len(cfg[mp])} image links, {cfg[mp]['SellerSKU'].nunique() if len(cfg[mp]) else 0} SKUs")
 
 # ---------------------------------------------------------------- tab 3
@@ -183,6 +194,9 @@ with tab_run:
         st.info("Upload at least one marketplace export in tab 2.")
     elif st.button("Run QC", type="primary"):
         long = pd.concat(cfg.values(), ignore_index=True)
+        if long.empty:
+            st.error("No image URLs were found in any marketplace file. Go to tab 2 and check the image columns.")
+            st.stop()
         frame = Image.open(frame_file).convert("RGBA") if frame_file else None
         urls = long["URL"].unique().tolist()
         prog = st.progress(0.0, text="Downloading and analysing images...")
