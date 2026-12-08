@@ -87,14 +87,17 @@ def label_slot(col):
     m = re.search(r"(\d+)", c)
     return f"Image {m.group(1)}" if m else str(col)
 
-def to_long(df, mp, sku_col, pid_col, img_cols):
+def to_long(df, mp, sku_col, pid_col, img_cols, pidmap=None):
+    pidmap = pidmap or {}
     rows = []
     for _, r in df.iterrows():
         for c in img_cols:
             u = str(r[c]).strip()
             if u.startswith("http"):
-                rows.append(dict(Marketplace=mp, PID=r[pid_col] if pid_col else "",
-                                 SellerSKU=str(r[sku_col]).strip(), Slot=label_slot(c),
+                sku = str(r[sku_col]).strip()
+                pid = pidmap.get(sku) or (str(r[pid_col]).strip() if pid_col else "")
+                rows.append(dict(Marketplace=mp, PID=pid,
+                                 SellerSKU=sku, Slot=label_slot(c),
                                  Column=c, URL=u, File=fname(u)))
     return pd.DataFrame(rows)
 
@@ -118,11 +121,13 @@ with tab_master:
     mf = st.file_uploader("Master file (.xlsx / .csv)", type=["xlsx", "csv"], key="master")
     master = read_any(mf)
     m_sku = m_files = None
+    m_pid = "(none)"
     if master is not None:
         cols = list(master.columns)
         m_sku = st.selectbox("Seller SKU column", cols, index=cols.index(find_col(cols, "sellersku", "sku")) if find_col(cols, "sellersku", "sku") in cols else 0)
         guess = [c for c in cols if re.search(r"file|image|img|name|url", str(c), re.I) and c != m_sku]
         m_files = st.multiselect("File name / image columns", cols, default=guess)
+        m_pid = st.selectbox("Product ID column (optional)", ["(none)"] + cols)
         st.dataframe(master.head(20), use_container_width=True)
 
 # ---------------------------------------------------------------- tab 2
@@ -140,6 +145,25 @@ with tab_files:
                 sheet = st.selectbox(f"{mp} sheet", names,
                                      index=names.index("template") if "template" in names else 0, key=mp + "s")
                 f.seek(0)
+            st.markdown("**Sales info file** (SellerSKU -> Product ID)")
+            si = st.file_uploader(f"{mp} sales info", type=["xlsx", "csv"], key=mp + "si")
+            pidmap = {}
+            if si is not None:
+                ssheet = None
+                if si.name.lower().endswith("xlsx"):
+                    sn = pd.ExcelFile(si).sheet_names
+                    ssheet = st.selectbox(f"{mp} sales info sheet", sn, key=mp + "sis")
+                    si.seek(0)
+                sdf = read_any(si, ssheet)
+                scols = list(sdf.columns)
+                gs = find_col(scols, "sellersku", "sku")
+                gp = find_col(scols, "productid", "itemid", "pid")
+                s_sku = st.selectbox("Sales info SellerSKU column", scols, key=mp + "sisk", index=scols.index(gs) if gs in scols else 0)
+                s_pid = st.selectbox("Sales info Product ID column", scols, key=mp + "sipd", index=scols.index(gp) if gp in scols else 0)
+                for k, v in zip(sdf[s_sku].astype(str).str.strip(), sdf[s_pid].astype(str).str.strip()):
+                    if k and v and k not in pidmap:
+                        pidmap[k] = v
+                st.success(f"{len(pidmap)} SellerSKU -> PID pairs")
             df = read_any(f, sheet) if f is not None else None
             if df is not None:
                 cols = list(df.columns)
@@ -148,7 +172,9 @@ with tab_files:
                 pid = st.selectbox("PID column", ["(none)"] + cols, key=mp + "p",
                                    index=(["(none)"] + cols).index(find_col(cols, "productid", "itemid", "pid")) if find_col(cols, "productid", "itemid", "pid") in cols else 0)
                 imgs = st.multiselect("Image columns", cols, default=image_cols(cols), key=mp + "i")
-                cfg[mp] = to_long(df, mp, sku, None if pid == "(none)" else pid, imgs)
+                cfg[mp] = to_long(df, mp, sku, None if pid == "(none)" else pid, imgs, pidmap)
+                nopid = int((cfg[mp].PID == "").sum()) if len(cfg[mp]) else 0
+                if nopid: st.warning(f"{nopid} image rows have no Product ID (SellerSKU not in sales info)")
                 st.success(f"{len(cfg[mp])} image links, {cfg[mp]['SellerSKU'].nunique() if len(cfg[mp]) else 0} SKUs")
 
 # ---------------------------------------------------------------- tab 3
@@ -219,6 +245,8 @@ with tab_run:
             long["InMaster"] = long.apply(lambda r: stem(r.File) in exp.get(r.SellerSKU, set()), axis=1)
             long["SKUInMaster"] = long.SellerSKU.isin(exp.keys())
         st.session_state["res"] = long
+        st.session_state["master_pid"] = ({str(r[m_sku]).strip(): str(r[m_pid]).strip() for _, r in master.iterrows()}
+                                          if master is not None and m_sku and m_pid != "(none)" else {})
         st.session_state["master_exp"] = exp if master is not None and m_sku and m_files else None
         st.success("Done. Open the Results tab.")
 
@@ -242,6 +270,22 @@ with tab_res:
         grp = res.groupby(["SellerSKU", "Marketplace"]).agg(
             PID=("PID", "first"), Images=("URL", "count"), Failed=("PASS", lambda s: int((~s).sum()))).reset_index()
         st.dataframe(grp, use_container_width=True)
+
+        st.subheader("Compare by SellerSKU -> Product ID (Master vs Lazada / Shopee / TikTok)")
+        cmp = pd.DataFrame({"SellerSKU": sorted(res.SellerSKU.unique())})
+        mpid = st.session_state.get("master_pid", {})
+        if mpid:
+            cmp["Master PID"] = cmp.SellerSKU.map(mpid)
+        for mp in MPS:
+            sub = res[res.Marketplace == mp]
+            if sub.empty:
+                continue
+            cmp[f"{mp} PID"] = cmp.SellerSKU.map(sub.groupby("SellerSKU").PID.first())
+            cmp[f"{mp} images"] = cmp.SellerSKU.map(sub.groupby("SellerSKU").size()).fillna(0).astype(int)
+            cmp[f"{mp} failed"] = cmp.SellerSKU.map(sub.groupby("SellerSKU").PASS.apply(lambda x: int((~x).sum()))).fillna(0).astype(int)
+        pidcols = [c for c in cmp.columns if c.endswith("PID")]
+        cmp["PID mismatch"] = cmp[pidcols].apply(lambda r: len({v for v in r if isinstance(v, str) and v}) > 1, axis=1)
+        st.dataframe(cmp, use_container_width=True)
 
         st.subheader("Image detail")
         f1, f2, f3 = st.columns(3)
@@ -272,4 +316,5 @@ with tab_res:
             res.to_excel(w, sheet_name="All images", index=False)
             res[~res.PASS].to_excel(w, sheet_name="Failures", index=False)
             grp.to_excel(w, sheet_name="By product", index=False)
+            cmp.to_excel(w, sheet_name="SKU-PID compare", index=False)
         st.download_button("Export to Excel", buf.getvalue(), "image_qc_results.xlsx")
