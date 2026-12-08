@@ -269,7 +269,7 @@ with tab_res:
 
         buf = io.BytesIO()
         with pd.ExcelWriter(buf, engine="openpyxl") as w:
-            res.to_excel(w, "All images", index=False)
-            res[~res.PASS].to_excel(w, "Failures", index=False)
-            grp.to_excel(w, "By product", index=False)
+            res.to_excel(w, sheet_name="All images", index=False)
+            res[~res.PASS].to_excel(w, sheet_name="Failures", index=False)
+            grp.to_excel(w, sheet_name="By product", index=False)
         st.download_button("Export to Excel", buf.getvalue(), "image_qc_results.xlsx")
