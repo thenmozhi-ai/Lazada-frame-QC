@@ -472,7 +472,10 @@ def fv_read_any(f, sheet=None):
             f.seek(0)
             return pd.read_csv(f, dtype=str, encoding="latin-1").fillna("")
     data, _ = _excel(f)
-    return pd.read_excel(io.BytesIO(data), sheet_name=sheet or 0, dtype=str).fillna("")
+    try:
+        return pd.read_excel(io.BytesIO(data), sheet_name=sheet or 0, dtype=str).fillna("")
+    except Exception:  # invalid <sheetViews> (activePane) is only hit while reading rows
+        return pd.read_excel(io.BytesIO(fv_strip_views(data)), sheet_name=sheet or 0, dtype=str).fillna("")
 
 def fv_find_col(cols, *keys):
     for k in keys:
