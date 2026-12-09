@@ -1,6 +1,5 @@
-streamlit>=1.38
+streamlit
 pandas
-numpy
-pillow
 requests
+pillow
 openpyxl
