@@ -13,12 +13,43 @@ st.title("Marketplace Image QC (Lazada / Shopee / TikTok)")
 MPS = ["Lazada", "Shopee", "TikTok"]
 
 # ---------------------------------------------------------------- helpers
+def _strip_views(data):
+    """Some exports (Shopee/TikTok) carry an invalid <sheetViews> block that openpyxl
+    rejects. View settings are irrelevant for the data, so drop them."""
+    import zipfile
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as zin, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+        for n in zin.namelist():
+            d = zin.read(n)
+            if n.startswith("xl/worksheets/") and n.endswith(".xml"):
+                d = re.sub(rb"<(\w+:)?sheetViews>.*?</(\w+:)?sheetViews>", b"", d, flags=re.S)
+                d = re.sub(rb"<(\w+:)?sheetViews\s*/>", b"", d)
+            zout.writestr(n, d)
+    return out.getvalue()
+
 def read_any(f, sheet=None):
     if f is None:
         return None
+    f.seek(0)
     if f.name.lower().endswith(".csv"):
-        return pd.read_csv(f, dtype=str).fillna("")
-    return pd.read_excel(f, sheet_name=sheet or 0, dtype=str).fillna("")
+        try:
+            return pd.read_csv(f, dtype=str).fillna("")
+        except UnicodeDecodeError:
+            f.seek(0)
+            return pd.read_csv(f, dtype=str, encoding="latin-1").fillna("")
+    data = f.read()
+    try:
+        return pd.read_excel(io.BytesIO(data), sheet_name=sheet or 0, dtype=str).fillna("")
+    except Exception:
+        return pd.read_excel(io.BytesIO(_strip_views(data)), sheet_name=sheet or 0, dtype=str).fillna("")
+
+def sheet_names(f):
+    f.seek(0)
+    data = f.read()
+    try:
+        return pd.ExcelFile(io.BytesIO(data)).sheet_names
+    except Exception:
+        return pd.ExcelFile(io.BytesIO(_strip_views(data))).sheet_names
 
 def find_col(cols, *keys):
     for k in keys:
@@ -158,7 +189,7 @@ with tab_files:
             if si is not None:
                 ssheet = None
                 if si.name.lower().endswith("xlsx"):
-                    sn = pd.ExcelFile(si).sheet_names
+                    sn = sheet_names(si)
                     ssheet = st.selectbox(f"{mp} sales info sheet", sn, key=mp + "sis")
                     si.seek(0)
                 sdf = read_any(si, ssheet)
@@ -178,7 +209,7 @@ with tab_files:
             if f is not None:
                 sheet = None
                 if f.name.lower().endswith("xlsx"):
-                    names = pd.ExcelFile(f).sheet_names
+                    names = sheet_names(f)
                     sheet = st.selectbox(f"{mp} sheet", names,
                                          index=names.index("template") if "template" in names else 0, key=mp + "s")
                     f.seek(0)
