@@ -36,12 +36,20 @@ def fname(url):
 def stem(name):
     return re.sub(r"\.(jpg|jpeg|png|webp|gif)$", "", name.lower().strip())
 
-@st.cache_data(show_spinner=False)
-def fetch(url):
+def analyse(url, frame):
+    """Download one image, keep only tiny derived data (never the full image)."""
     try:
         r = requests.get(url, timeout=15)
         r.raise_for_status()
-        return Image.open(io.BytesIO(r.content)).convert("RGBA")
+        if len(r.content) > 25_000_000:
+            return None
+        im = Image.open(io.BytesIO(r.content))
+        w, h = im.size
+        im.draft("RGB", (600, 600))
+        small = im.convert("RGBA").resize((256, 256))
+        del r, im
+        return dict(w=w, h=h, hash=dhash(small),
+                    fscore=frame_score(small, frame) if frame is not None else None)
     except Exception:
         return None
 
@@ -204,7 +212,7 @@ with tab_run:
         if long.empty:
             st.error("No image URLs were found in any marketplace file. Go to tab 2 and check the image columns.")
             st.stop()
-        frame = Image.open(frame_file).convert("RGBA") if frame_file else None
+        frame = Image.open(frame_file).convert("RGBA").resize((256, 256)) if frame_file else None
         mrows = []
         if master is not None and m_sku and m_files:
             for _, r in master.iterrows():
@@ -221,11 +229,7 @@ with tab_run:
         prog = st.progress(0.0, text="Downloading and analysing images...")
 
         def work(u):
-            im = fetch(u)
-            if im is None:
-                return u, None
-            return u, dict(w=im.width, h=im.height, hash=dhash(im),
-                           fscore=frame_score(im, frame) if frame else None)
+            return u, analyse(u, frame)
 
         info = {}
         with ThreadPoolExecutor(workers) as ex:
