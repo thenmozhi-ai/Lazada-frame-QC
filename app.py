@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageFilter
 
 st.set_page_config(page_title="Marketplace QC", layout="wide")
 
@@ -84,7 +84,7 @@ def analyse(url, frame):
         small = im.convert("RGBA").resize((256, 256))
         del r, im
         return dict(w=w, h=h, hash=dhash(small),
-                    fscore=frame_score(small, frame) if frame is not None else None)
+                    fscore=score_pil(small, frame) if frame is not None else None)
     except Exception:
         return None
 
@@ -155,7 +155,9 @@ def image_qc_page():
     with st.sidebar:
         st.header("QC rules")
         frame_file = st.file_uploader("Sample frame (PNG with transparency best)", type=["png", "jpg", "jpeg", "webp"])
-        frame_tol = st.slider("Frame max difference (0-255, lower = stricter)", 5, 80, 30)
+        frame_tol = st.slider("Frame max difference (higher = more tolerant)", 5, 100, 35)
+        fa_mode = st.selectbox("Frame area", ["Auto", "Transparent", "Non-white", "Border"])
+        fa_border = st.slider("Border thickness % (Border mode)", 3, 30, 12) / 100
         min_size = st.number_input("Min size (px, shortest side)", value=550, step=10)
         hash_tol = st.slider("Same-image tolerance (hash distance, 0 = identical)", 0, 60, 20)
         workers = st.slider("Download threads", 2, 32, 12)
@@ -249,7 +251,7 @@ def image_qc_page():
             if long.empty:
                 st.error("No image URLs were found in any marketplace file. Go to tab 2 and check the image columns.")
                 st.stop()
-            frame = Image.open(frame_file).convert("RGBA").resize((256, 256)) if frame_file else None
+            frame = [prep_frame(Image.open(frame_file), fa_mode, fa_border)] if frame_file else None
             mrows = []
             if master is not None and m_sku and m_files:
                 for _, r in master.iterrows():
@@ -526,20 +528,45 @@ def collect(src):
     return pd.DataFrame(rows, columns=["SellerSKU", "PID", "Column", "URL"])
 
 # ------------------------------------------------------------------ frame maths
-def prep_frame(img):
-    fr = img.convert("RGBA").resize((256, 256))
+S = 128
+
+def _blur(a):
+    im = Image.fromarray(np.clip(a, 0, 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(1.2))
+    return np.asarray(im, dtype=np.float32)
+
+def prep_frame(img, mode="Auto", border=0.12):
+    """Returns (blurred rgb, mask of frame pixels, mode used).
+    Auto: transparent frame -> alpha; frame on white -> non-white pixels; else outer border."""
+    fr = img.convert("RGBA").resize((S, S))
     a = np.asarray(fr, dtype=np.float32)
     rgb, alpha = a[..., :3], a[..., 3]
-    if alpha.min() > 250:                      # opaque frame -> compare outer border only
-        mask = np.zeros((256, 256), bool)
-        b = 20
-        mask[:b], mask[-b:], mask[:, :b], mask[:, -b:] = True, True, True, True
-    else:                                      # transparent centre -> compare where frame is drawn
+    white = rgb.min(axis=2) >= 235
+    if mode == "Auto":
+        if (alpha <= 250).mean() > 0.05:
+            mode = "Transparent"
+        elif white.mean() >= 0.2:
+            mode = "Non-white"
+        else:
+            mode = "Border"
+    mask = None
+    if mode == "Transparent":
         mask = alpha > 30
-    return rgb, mask
+    elif mode == "Non-white":
+        mask = (~white) & (alpha > 30)
+    if mask is None or mask.mean() < 0.01:
+        mode = "Border"
+        b = max(2, int(S * border))
+        mask = np.zeros((S, S), bool)
+        mask[:b], mask[-b:], mask[:, :b], mask[:, -b:] = True, True, True, True
+    return _blur(rgb), mask, mode
+
+def score_pil(im, frames):
+    """Mean abs colour difference (0-255) on the frame pixels; lowest over all sample frames."""
+    arr = _blur(np.asarray(im.convert("RGB").resize((S, S)), dtype=np.float32))
+    return min(float(np.abs(arr[m] - rgb[m]).mean()) for rgb, m, _ in frames)
 
 def fv_analyse(url, frames):
-    """Download one image, return only small derived data (never keep the image)."""
+    """Download one image, return only its frame score (the image itself is discarded)."""
     try:
         r = requests.get(url, timeout=15)
         r.raise_for_status()
@@ -547,148 +574,188 @@ def fv_analyse(url, frames):
             return None
         im = Image.open(io.BytesIO(r.content))
         im.draft("RGB", (600, 600))
-        arr = np.asarray(im.convert("RGB").resize((256, 256)), dtype=np.float32)
-        best = min(float(np.abs(arr[m] - rgb[m]).mean()) if m.any() else 255.0 for rgb, m in frames)
-        return best
+        return score_pil(im, frames)
     except Exception:
         return None
 
 def join(urls):
     return "\n".join(dict.fromkeys(urls))
 
+def calibrate(url, frames, tol):
+    try:
+        r = requests.get(url, timeout=15)
+        r.raise_for_status()
+        im = Image.open(io.BytesIO(r.content)).convert("RGB")
+    except Exception:
+        st.error("Could not load that image URL.")
+        return
+    sc = score_pil(im, frames)
+    cols = st.columns(1 + len(frames))
+    cols[0].image(im, caption="Report image", width=220)
+    for c, (_, m, mode) in zip(cols[1:], frames):
+        c.image(Image.fromarray(m.astype(np.uint8) * 255), caption=f"Frame pixels compared ({mode})", width=220)
+    if sc <= tol:
+        st.success(f"Frame detected. Difference {sc:.1f} <= limit {tol}.")
+    else:
+        st.warning(f"Frame NOT detected. Difference {sc:.1f} > limit {tol}. "
+                   f"If this image really has the frame, raise the limit to about {sc * 1.2:.0f}, "
+                   f"or change 'Frame area'.")
+
 # ------------------------------------------------------------------ UI
 def render():
     st.header("Frame Validation (Sample Frame Validation)")
     st.caption("Checks every image of every SKU/PID in Sales Info and Stock & Price against the sample frame, "
                "and cross-verifies with the Media Data file.")
+    t_media, t_frame, t_rep, t_run = st.tabs(
+        ["1. Media Data", "2. Sample frame", "3. Reports", "4. Run & results"])
 
-    c0, c1 = st.columns([2, 1])
-    with c0:
+    with t_media:
+        st.subheader("Media Data (master)")
+        st.caption("Upload the media data file with SellerSKU and image URL columns.")
+        media = source_block("Media Data file", "media")
+
+    with t_frame:
+        st.subheader("Sample frame")
         frame_files = st.file_uploader("Sample frame image(s)", type=["png", "jpg", "jpeg", "webp"],
                                        accept_multiple_files=True, key=K + "frames")
-    with c1:
-        tol = st.slider("Frame max difference (lower = stricter)", 5, 80, 30, key=K + "tol")
+        c1, c2, c3 = st.columns(3)
+        area = c1.selectbox("Frame area", ["Auto", "Transparent", "Non-white", "Border"], key=K + "area",
+                            help="Auto: transparent frame -> drawn pixels; frame on white -> non-white pixels; "
+                                 "otherwise the outer border.")
+        border = c2.slider("Border thickness % (Border mode)", 3, 30, 12, key=K + "bd") / 100
+        tol = c3.slider("Frame max difference (higher = more tolerant)", 5, 100, 35, key=K + "tol")
+        frames = [prep_frame(Image.open(f), area, border) for f in frame_files] if frame_files else []
+        if frames:
+            st.caption("Mode used: " + ", ".join(m for _, _, m in frames))
+        with st.expander("Test / calibrate on one image"):
+            st.caption("Paste the URL of a report image that DOES have the frame to see the score "
+                       "and set the limit correctly.")
+            turl = st.text_input("Image URL", key=K + "turl")
+            if st.button("Test this image", key=K + "test"):
+                if frames and turl.strip():
+                    calibrate(turl.strip(), frames, tol)
+                else:
+                    st.error("Upload a sample frame and paste an image URL.")
+
+    with t_rep:
+        a, b = st.columns(2)
+        with a:
+            st.subheader("Sales Info")
+            sales = source_block("Sales Info report", "sales")
+        with b:
+            st.subheader("Stock & Price")
+            sp = source_block("Stock and Price report", "sp")
+
+    with t_run:
         workers = st.slider("Download threads", 2, 32, 12, key=K + "thr")
+        if st.button("Run Frame Validation", type="primary", key=K + "run"):
+            if not frames:
+                st.error("Upload at least one sample frame image (tab 2)."); st.stop()
+            if not (sales or sp):
+                st.error("Upload the Sales Info and/or Stock & Price report (tab 3)."); st.stop()
+            if media is None:
+                st.error("Upload the Media Data file (tab 1)."); st.stop()
 
-    a, b, c = st.columns(3)
-    with a:
-        st.subheader("Media Data")
-        media = source_block("Media Data file", "media")
-    with b:
-        st.subheader("Sales Info")
-        sales = source_block("Sales Info report", "sales")
-    with c:
-        st.subheader("Stock & Price")
-        sp = source_block("Stock and Price report", "sp")
+            empty = pd.DataFrame(columns=["SellerSKU", "PID", "Column", "URL"])
+            si = collect(sales) if sales else empty
+            spl = collect(sp) if sp else empty
+            md = collect(media)
+            key = lambda s: str(s).strip().upper()
+            for d in (si, spl, md):
+                d["K"] = d.SellerSKU.map(key)
 
-    if st.button("Run Frame Validation", type="primary", key=K + "run"):
-        if not frame_files:
-            st.error("Upload at least one sample frame image."); st.stop()
-        if not (sales or sp):
-            st.error("Upload the Sales Info and/or Stock & Price report."); st.stop()
-        if media is None:
-            st.error("Upload the Media Data file."); st.stop()
+            urls = list(set(si.URL) | set(spl.URL) | set(md.URL))
+            if not urls:
+                st.error("No image URLs found. Check the image URL columns."); st.stop()
+            prog = st.progress(0.0, text="Downloading and checking images...")
+            score = {}
+            with ThreadPoolExecutor(workers) as ex:
+                for i, (u, sc) in enumerate(zip(urls, ex.map(lambda u: fv_analyse(u, frames), urls)), 1):
+                    score[u] = sc
+                    prog.progress(i / len(urls))
+            prog.empty()
+            has = lambda u: score.get(u) is not None and score[u] <= tol
 
-        frames = [prep_frame(Image.open(f)) for f in frame_files]
-        empty = pd.DataFrame(columns=["SellerSKU", "PID", "Column", "URL"])
-        si = collect(sales) if sales else empty
-        spl = collect(sp) if sp else empty
-        md = collect(media)
-        key = lambda s: str(s).strip().upper()
-        for d in (si, spl, md):
-            d["K"] = d.SellerSKU.map(key)
+            msk = set(media["df"][media["sku"]].map(key))
+            skus = {}
+            for src in (sales, sp):
+                if src:
+                    pids = (src["df"][src["pid"]].astype(str).str.strip()
+                            if src["pid"] != "(none)" else [""] * len(src["df"]))
+                    for s_, p in zip(src["df"][src["sku"]].astype(str).str.strip(), pids):
+                        if s_:
+                            skus.setdefault(key(s_), [s_, ""])
+                            if p and not skus[key(s_)][1]:
+                                skus[key(s_)][1] = p
 
-        urls = list(set(si.URL) | set(spl.URL) | set(md.URL))
-        if not urls:
-            st.error("No image URLs found. Check the image URL columns."); st.stop()
-        prog = st.progress(0.0, text="Downloading and checking images...")
-        score = {}
-        with ThreadPoolExecutor(workers) as ex:
-            for i, (u, s) in enumerate(zip(urls, ex.map(lambda u: fv_analyse(u, frames), urls)), 1):
-                score[u] = s
-                prog.progress(i / len(urls))
-        prog.empty()
-        has = lambda u: score.get(u) is not None and score[u] <= tol
+            rows, detail = [], []
+            for k, (sku, pid) in skus.items():
+                su = list(dict.fromkeys(si[si.K == k].URL))
+                pu = list(dict.fromkeys(spl[spl.K == k].URL))
+                allu = list(dict.fromkeys(su + pu))
+                framed = sum(has(u) for u in allu)
+                mu = list(dict.fromkeys(md[md.K == k].URL))
+                if k not in msk:
+                    mf = "Not in master"
+                elif not mu:
+                    mf = "No image in master"
+                else:
+                    mf = "Yes" if any(has(u) for u in mu) else "No"
 
-        msk = set(media["df"][media["sku"]].map(key))
-        skus = {}
-        for src in (sales, sp):
-            if src:
-                for s, p in zip(src["df"][src["sku"]].astype(str).str.strip(),
-                                src["df"][src["pid"]].astype(str).str.strip() if src["pid"] != "(none)" else [""] * len(src["df"])):
-                    if s:
-                        skus.setdefault(key(s), [s, ""])
-                        if p and not skus[key(s)][1]:
-                            skus[key(s)][1] = p
+                if mf == "Not in master":
+                    st_, cm = "Not in master", "Not available in master"
+                elif mf == "No image in master":
+                    st_, cm = "Cannot verify", "Not available in master"
+                elif mf == "No":
+                    st_, cm = "Mismatch", "Frame mismatch"
+                elif allu and framed == len(allu):
+                    st_, cm = "Updated", "All good"
+                elif framed == 0:
+                    st_, cm = "Not updated", "Not updated frame"
+                else:
+                    st_, cm = "Partial", "Frame mismatch"
 
-        rows, detail = [], []
-        for k, (sku, pid) in skus.items():
-            su = list(dict.fromkeys(si[si.K == k].URL))
-            pu = list(dict.fromkeys(spl[spl.K == k].URL))
-            allu = list(dict.fromkeys(su + pu))
-            framed = sum(has(u) for u in allu)
-            mu = list(dict.fromkeys(md[md.K == k].URL))
-            if k not in msk:
-                mf = "Not in master"
-            elif not mu:
-                mf = "No image in master"
-            else:
-                mf = "Yes" if any(has(u) for u in mu) else "No"
+                if su and pu:
+                    same = "Same" if set(su) == set(pu) else "Different"
+                else:
+                    same = "Only in Sales Info" if su else ("Only in Stock & Price" if pu else "No image")
+                rows.append({"PID": pid, "SellerSKU": sku,
+                             "Image URL - Sales Info": join(su),
+                             "Image URL - Stock and Price Report": join(pu),
+                             "Media Data frame availability": mf,
+                             "Frame validation status": st_,
+                             "Validation comment": cm,
+                             "Images with frame": f"{framed}/{len(allu)}",
+                             "Sales Info vs Stock&Price URLs": same})
+                for src_name, lst in (("Sales Info", su), ("Stock and Price", pu), ("Media Data", mu)):
+                    for u in lst:
+                        detail.append({"PID": pid, "SellerSKU": sku, "Source": src_name, "URL": u,
+                                       "Frame diff": None if score.get(u) is None else round(score[u], 1),
+                                       "Frame matched": has(u) if score.get(u) is not None else "Image not loaded"})
+            st.session_state[K + "res"] = pd.DataFrame(rows)
+            st.session_state[K + "det"] = pd.DataFrame(detail)
 
-            if mf == "Not in master":
-                st_, cm = "Not in master", "Not available in master"
-            elif mf == "No image in master":
-                st_, cm = "Cannot verify", "Not available in master"
-            elif mf == "No":
-                st_, cm = "Mismatch", "Frame mismatch"
-            elif allu and framed == len(allu):
-                st_, cm = "Updated", "All good"
-            elif framed == 0:
-                st_, cm = "Not updated", "Not updated frame"
-            else:
-                st_, cm = "Partial", "Frame mismatch"
+        res = st.session_state.get(K + "res")
+        if res is None:
+            st.info("Upload the files in tabs 1-3, then press Run.")
+            return
+        det = st.session_state[K + "det"]
+        st.subheader("Result")
+        st.write(res["Validation comment"].value_counts().rename("SKUs").to_frame())
+        opts = sorted(res["Validation comment"].unique())
+        pick = st.multiselect("Show comments", opts, default=opts, key=K + "filter")
+        st.dataframe(res[res["Validation comment"].isin(pick)])
+        with st.expander("Image-level detail (frame difference per image)", expanded=False):
+            st.dataframe(det)
 
-            if su and pu:
-                same = "Same" if set(su) == set(pu) else "Different"
-            else:
-                same = "Only in Sales Info" if su else ("Only in Stock & Price" if pu else "No image")
-            rows.append({"PID": pid, "SellerSKU": sku,
-                         "Image URL - Sales Info": join(su),
-                         "Image URL - Stock and Price Report": join(pu),
-                         "Media Data frame availability": mf,
-                         "Frame validation status": st_,
-                         "Validation comment": cm,
-                         "Images with frame": f"{framed}/{len(allu)}",
-                         "Sales Info vs Stock&Price URLs": same})
-            for src_name, lst in (("Sales Info", su), ("Stock and Price", pu), ("Media Data", mu)):
-                for u in lst:
-                    detail.append({"PID": pid, "SellerSKU": sku, "Source": src_name, "URL": u,
-                                   "Frame diff": None if score.get(u) is None else round(score[u], 1),
-                                   "Frame matched": has(u) if score.get(u) is not None else "Image not loaded"})
-        st.session_state[K + "res"] = pd.DataFrame(rows)
-        st.session_state[K + "det"] = pd.DataFrame(detail)
-
-    res = st.session_state.get(K + "res")
-    if res is None:
-        return
-    det = st.session_state[K + "det"]
-    st.subheader("Result")
-    st.write(res["Validation comment"].value_counts().rename("SKUs").to_frame())
-    opts = sorted(res["Validation comment"].unique())
-    pick = st.multiselect("Show comments", opts, default=opts, key=K + "filter")
-    st.dataframe(res[res["Validation comment"].isin(pick)])
-    with st.expander("Image-level detail"):
-        st.dataframe(det)
-
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as w:
-        res.to_excel(w, sheet_name="Frame validation", index=False)
-        det.to_excel(w, sheet_name="Image detail", index=False)
-        for ws in w.book.worksheets:
-            for col in ws.columns:
-                ws.column_dimensions[col[0].column_letter].width = 28
-    st.download_button("Download Excel report", buf.getvalue(), "frame_validation.xlsx", key=K + "dl")
-
+        buf = io.BytesIO()
+        with pd.ExcelWriter(buf, engine="openpyxl") as w:
+            res.to_excel(w, sheet_name="Frame validation", index=False)
+            det.to_excel(w, sheet_name="Image detail", index=False)
+            for ws in w.book.worksheets:
+                for col in ws.columns:
+                    ws.column_dimensions[col[0].column_letter].width = 28
+        st.download_button("Download Excel report", buf.getvalue(), "frame_validation.xlsx", key=K + "dl")
 
 
 # ================================================================ mode switch
