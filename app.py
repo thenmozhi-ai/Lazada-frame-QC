@@ -758,10 +758,291 @@ def render():
         st.download_button("Download Excel report", buf.getvalue(), "frame_validation.xlsx", key=K + "dl")
 
 
+# ================================================================ Frame QC (multi-marketplace)
+QC_MPS = ["Shopee", "TikTok", "Lazada", "Zalora", "Shopify", "Other"]
+QC_NAME_RULES = [("Shopee", ("shopee", "mass_update", "sales_info")), ("TikTok", ("tiktok", "batchedit")),
+                 ("Lazada", ("lazada", "pricestock")), ("Zalora", ("zalora", "sellerstock", "sellerstatus")),
+                 ("Shopify", ("shopify", "products_export", "d2c"))]
+GREEN = {"Available", "Pass", "Frame Available"}
+AMBER = {"Pending Verification"}
+RED = {"Missing", "Broken", "Not Available", "Fail", "Frame Missing", "Master Not Available",
+       "Frame Missing – Link Not Accessible", "SKU Not Found"}
+FILL = {"g": "C6EFCE", "r": "FFC7CE", "a": "FFEB9C"}
+
+def qc_color(v):
+    v = str(v)
+    return "g" if v in GREEN else "a" if v in AMBER else "r" if v in RED else None
+
+def qc_detect_mp(name, cols):
+    n = name.lower()
+    for mp, keys in QC_NAME_RULES:
+        if any(k in n for k in keys):
+            return mp
+    c = " ".join(str(x).lower() for x in cols)
+    flat = re.sub(r"[^a-z0-9]", "", c)
+    if "et_title" in c: return "Shopee"
+    if "variant sku" in c or "image src" in c: return "Shopify"
+    if "shopsku" in flat: return "Lazada"
+    if "seller_sku" in c and "product_id" in c: return "TikTok"
+    return "Other"
+
+def qc_guess_img(df):
+    cols = [c for c in df.columns if re.search(r"image|img|photo|picture", str(c), re.I)]
+    if cols:
+        return cols
+    return [c for c in df.columns if df[c].astype(str).str.contains(r"https?://.*\.(?:jpe?g|png|webp)", case=False, regex=True).mean() > 0.2]
+
+@st.cache_data(show_spinner=False, max_entries=30)
+def qc_load(name, data, sheet):
+    f = io.BytesIO(data)
+    f.name = name
+    return fv_read_any(f, sheet)
+
+@st.cache_data(show_spinner=False, max_entries=30)
+def qc_sheets(name, data):
+    f = io.BytesIO(data)
+    return _excel(f)[1]
+
+def qc_analyse(url, frames):
+    """loaded = URL returns a decodable image; score = frame difference (None if no sample frame)."""
+    try:
+        r = requests.get(url, timeout=15)
+        r.raise_for_status()
+        if len(r.content) > 25_000_000:
+            return dict(loaded=False, score=None)
+        im = Image.open(io.BytesIO(r.content))
+        im.draft("RGB", (600, 600))
+        im = im.convert("RGB")
+        return dict(loaded=True, score=score_pil(im, frames) if frames else None)
+    except Exception:
+        return dict(loaded=False, score=None)
+
+def qc_excel(sheets, summary, extra):
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        summary.to_excel(w, sheet_name="QC Summary", index=False)
+        for name, d in sheets.items():
+            d.to_excel(w, sheet_name=name[:31], index=False)
+        if extra is not None and len(extra):
+            extra.to_excel(w, sheet_name="Master SKU Not Found", index=False)
+        from openpyxl.styles import PatternFill, Font
+        for ws in w.book.worksheets:
+            ws.freeze_panes = "A2"
+            heads = {c.value: c.column for c in ws[1]}
+            for c in ws[1]:
+                c.font = Font(bold=True)
+                ws.column_dimensions[c.column_letter].width = 46 if "URL" in str(c.value) or "Comment" in str(c.value) else 22
+            for col in ("Frame Image Status", "Master Image Status", "Final QC Status", "QC Comments"):
+                if col in heads:
+                    for row in ws.iter_rows(min_row=2, min_col=heads[col], max_col=heads[col]):
+                        k = qc_color(row[0].value)
+                        if k:
+                            row[0].fill = PatternFill("solid", fgColor=FILL[k])
+    return buf.getvalue()
+
+def render_qc():
+    st.header("Frame QC - Multiple Marketplace Validation")
+    st.caption("Upload Shopee / TikTok / Lazada / Zalora / Shopify files together. Every image link of every SKU is "
+               "opened and checked against the sample frame; missing frames are cross-checked with the master images.")
+    t_files, t_master, t_frame, t_run = st.tabs(
+        ["1. Marketplace files", "2. Master images", "3. Sample frame", "4. Run & results"])
+
+    cfgs = []
+    with t_files:
+        files = st.file_uploader("Marketplace files (select several at once)", type=["xlsx", "csv"],
+                                 accept_multiple_files=True, key="qc_files")
+        for i, f in enumerate(files or []):
+            sheet = None
+            if f.name.lower().endswith("xlsx"):
+                names = qc_sheets(f.name, f.getvalue())
+                di = next((j for j, n in enumerate(names) if "template" in n.lower()), 0)
+            with st.expander(f"{f.name}", expanded=False):
+                k = f"qc{i}_{f.name}_"
+                if f.name.lower().endswith("xlsx"):
+                    sheet = st.selectbox("Sheet", names, index=di, key=k + "sh")
+                df = qc_load(f.name, f.getvalue(), sheet)
+                cols = list(df.columns)
+                mp0 = qc_detect_mp(f.name, cols)
+                mp = st.selectbox("Marketplace (auto-detected)", QC_MPS, index=QC_MPS.index(mp0), key=k + "mp")
+                g = find_col(cols, "sellersku", "sku")
+                sku = st.selectbox("SKU column", cols, index=cols.index(g) if g in cols else 0, key=k + "sku")
+                opts = ["(none)"] + cols
+                nm = find_col(cols, "productname", "itemname", "producttitle", "title", "name")
+                name_c = st.selectbox("Product name column", opts, index=opts.index(nm) if nm in opts else 0, key=k + "nm")
+                p = find_col(cols, "productid", "itemid", "pid")
+                pid_c = st.selectbox("Product ID column", opts, index=opts.index(p) if p in opts else 0, key=k + "pid")
+                imgs = st.multiselect("Image URL columns (all are checked)", cols, default=qc_guess_img(df), key=k + "img")
+                cfgs.append(dict(file=f.name, mp=mp, df=df, sku=sku, name=name_c, pid=pid_c, imgs=imgs))
+            st.write(f"**{f.name}** -> {mp} | {len(df)} rows | {len(imgs)} image columns")
+
+    with t_master:
+        st.subheader("Master image reference")
+        st.caption("SKU + master image URL columns. Used to cross-check SKUs whose frame is missing.")
+        master = source_block("Master Image file", "qcmaster")
+
+    with t_frame:
+        frame_files = st.file_uploader("Sample frame image(s)", type=["png", "jpg", "jpeg", "webp"],
+                                       accept_multiple_files=True, key="qc_frames")
+        c1, c2, c3 = st.columns(3)
+        area = c1.selectbox("Frame area", ["Auto", "Transparent", "Non-white", "Border"], key="qc_area")
+        border = c2.slider("Border thickness % (Border mode)", 3, 30, 12, key="qc_bd") / 100
+        tol = c3.slider("Frame max difference (higher = more tolerant)", 5, 100, 35, key="qc_tol")
+        frames = [prep_frame(Image.open(f), area, border) for f in frame_files] if frame_files else []
+        if frames:
+            st.caption("Mode used: " + ", ".join(m for _, _, m in frames))
+        with st.expander("Test / calibrate on one image"):
+            turl = st.text_input("URL of an image that has the frame", key="qc_turl")
+            if st.button("Test this image", key="qc_test"):
+                if frames and turl.strip():
+                    calibrate(turl.strip(), frames, tol)
+                else:
+                    st.error("Upload a sample frame and paste an image URL.")
+
+    with t_run:
+        workers = st.slider("Download threads", 2, 32, 12, key="qc_thr")
+        if st.button("Run Frame QC", type="primary", key="qc_run"):
+            if not cfgs:
+                st.error("Upload at least one marketplace file (tab 1)."); st.stop()
+            key = lambda x: str(x).strip().upper()
+            recs, blanks = {}, {}
+            for c in cfgs:
+                df, mp = c["df"], c["mp"]
+                hcol = next((x for x in df.columns if str(x).strip().lower() == "handle"), None)
+                row_urls = [[u for col in c["imgs"] for u in urls_in(r[col])] for _, r in df.iterrows()]
+                hurls = {}
+                if hcol:
+                    for (_, r), us in zip(df.iterrows(), row_urls):
+                        hurls.setdefault(str(r[hcol]).strip(), []).extend(us)
+                for (_, r), us in zip(df.iterrows(), row_urls):
+                    sku = str(r[c["sku"]]).strip()
+                    if hcol:
+                        us = us + hurls.get(str(r[hcol]).strip(), [])
+                    if not sku:
+                        if us and not hcol:
+                            blanks.setdefault(mp, []).append(dict(sku="(blank)", pid="", name="", urls=us, file=c["file"]))
+                        continue
+                    d = recs.setdefault(mp, {}).setdefault(key(sku), dict(
+                        sku=sku, pid="", name="", urls=[], file=c["file"]))
+                    d["urls"] = list(dict.fromkeys(d["urls"] + us))
+                    if c["pid"] != "(none)" and not d["pid"]:
+                        d["pid"] = str(r[c["pid"]]).strip()
+                    if c["name"] != "(none)" and not d["name"]:
+                        d["name"] = str(r[c["name"]]).strip()
+                    if c["file"] not in d["file"]:
+                        d["file"] += ", " + c["file"]
+
+            mrec = {}
+            msk = set()
+            if master is not None:
+                msk = set(master["df"][master["sku"]].map(key))
+                for _, r in collect(master).iterrows():
+                    mrec.setdefault(key(r.SellerSKU), []).append(r.URL)
+            all_urls = {u for m in recs.values() for d in m.values() for u in d["urls"]}
+            all_urls |= {u for m in blanks.values() for d in m for u in d["urls"]}
+            all_urls |= {u for us in mrec.values() for u in us}
+            all_urls = list(all_urls)
+            info = {}
+            prog = st.progress(0.0, text=f"Opening {len(all_urls)} image links...")
+            with ThreadPoolExecutor(workers) as ex:
+                for i, (u, r_) in enumerate(zip(all_urls, ex.map(lambda u: qc_analyse(u, frames), all_urls)), 1):
+                    info[u] = r_
+                    if i % 20 == 0 or i == len(all_urls):
+                        prog.progress(i / max(len(all_urls), 1))
+            prog.empty()
+
+            def judge(mp, d, k):
+                us = d["urls"]
+                ok = [u for u in us if info[u]["loaded"]]
+                bad = [u for u in us if not info[u]["loaded"]]
+                fr = [u for u in ok if frames and info[u]["score"] is not None and info[u]["score"] <= tol]
+                if not us: fs = "Missing"
+                elif fr: fs = "Available"
+                elif not ok: fs = "Broken"
+                elif not frames: fs = "Pending Verification"
+                else: fs = "Missing"
+                if master is None: ms = "Pending Verification"
+                elif k is None: ms = "Not Available"
+                elif k not in msk: ms = "Not Available"
+                elif any(info[u]["loaded"] for u in mrec.get(k, [])): ms = "Available"
+                else: ms = "Pending Verification"
+                if k is None:
+                    cm, fin = "SKU Not Found", "Fail"
+                elif fs == "Available": cm, fin = "Frame Available", "Pass"
+                elif fs == "Broken": cm, fin = "Frame Missing – Link Not Accessible", "Fail"
+                elif fs == "Pending Verification": cm, fin = "Pending Verification", "Pending Verification"
+                elif ms == "Available": cm, fin = "Frame Missing", "Fail"
+                elif ms == "Not Available": cm, fin = "Master Not Available", "Fail"
+                else: cm, fin = "Pending Verification", "Pending Verification"
+                return {"Marketplace": mp, "SKU": d["sku"], "Product Name": d["name"],
+                        "Frame Image URL": (fr[0] if fr else (us[0] if us else "")),
+                        "Frame Image Status": fs, "Master Image Status": ms,
+                        "Final QC Status": fin, "QC Comments": cm,
+                        "PID": d["pid"], "Images checked": len(us), "Images with frame": len(fr),
+                        "Broken links": "\n".join(bad), "Source file": d["file"]}
+
+            sheets, seen_keys = {}, set()
+            for mp in sorted(set(recs) | set(blanks), key=lambda x: QC_MPS.index(x)):
+                rows = [judge(mp, d, k) for k, d in recs.get(mp, {}).items()]
+                rows += [judge(mp, d, None) for d in blanks.get(mp, [])]
+                sheets[mp] = pd.DataFrame(rows)
+                seen_keys |= set(recs.get(mp, {}))
+            cats = {"Frame Available": "Frame Available", "Frame Missing": "Frame Missing",
+                    "Master Not Available": "Master Not Available",
+                    "Frame Missing – Link Not Accessible": "Broken Link",
+                    "Pending Verification": "Pending Verification", "SKU Not Found": "SKU Not Found"}
+            srows = []
+            for mp, d in sheets.items():
+                r_ = {"Marketplace": mp, "Total SKU": len(d)}
+                for cm, lab in cats.items():
+                    r_[lab] = int((d["QC Comments"] == cm).sum())
+                srows.append(r_)
+            summ = pd.DataFrame(srows)
+            if len(summ):
+                tot = {"Marketplace": "ALL MARKETPLACES"}
+                tot.update({c: int(summ[c].sum()) for c in summ.columns if c != "Marketplace"})
+                summ = pd.concat([summ, pd.DataFrame([tot])], ignore_index=True)
+            allsheet = pd.concat(sheets.values(), ignore_index=True) if sheets else pd.DataFrame()
+            sheets_out = dict(sheets)
+            sheets_out["All Marketplaces"] = allsheet
+            extra = None
+            if master is not None:
+                mdf = master["df"]
+                miss = [str(x).strip() for x in mdf[master["sku"]] if str(x).strip() and key(x) not in seen_keys]
+                extra = pd.DataFrame({"SKU": miss, "QC Comments": "SKU Not Found",
+                                      "Note": "In master but not in any uploaded marketplace file"})
+            st.session_state["qc_out"] = dict(sheets=sheets_out, summary=summ, extra=extra,
+                                              xlsx=qc_excel(sheets_out, summ, extra))
+
+        out = st.session_state.get("qc_out")
+        if out is None:
+            st.info("Upload files in tabs 1-3, then press Run.")
+            return
+        if master is None:
+            st.warning("No master image file uploaded - missing frames are shown as Pending Verification.")
+        if not frames:
+            st.warning("No sample frame uploaded - available images are shown as Pending Verification.")
+        st.subheader("QC Summary")
+        st.dataframe(out["summary"])
+        st.download_button("Download consolidated Excel report", out["xlsx"], "frame_qc_report.xlsx", key="qc_dl")
+        pick = st.selectbox("View marketplace", list(out["sheets"]), key="qc_view")
+        d = out["sheets"][pick]
+        if len(d):
+            f_ = st.multiselect("QC Comments", sorted(d["QC Comments"].unique()), default=sorted(d["QC Comments"].unique()), key="qc_flt")
+            d = d[d["QC Comments"].isin(f_)]
+            cols_ = ["Frame Image Status", "Master Image Status", "Final QC Status", "QC Comments"]
+            st.dataframe(d.style.apply(lambda col: [
+                f"background-color: #{FILL[qc_color(v)]}; color: #000" if qc_color(v) else "" for v in col], subset=cols_))
+        if out["extra"] is not None and len(out["extra"]):
+            with st.expander(f"{len(out['extra'])} master SKUs not found in any marketplace file"):
+                st.dataframe(out["extra"])
+
+
 # ================================================================ mode switch
-mode = st.sidebar.radio("Mode", ["Marketplace Image QC", "Frame Validation"], key="mode")
+mode = st.sidebar.radio("Mode", ["Marketplace Image QC", "Frame Validation", "Frame QC (Multi-marketplace)"], key="mode")
 st.sidebar.divider()
 if mode == "Frame Validation":
     render()
+elif mode.startswith("Frame QC"):
+    render_qc()
 else:
     image_qc_page()
