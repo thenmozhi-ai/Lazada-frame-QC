@@ -763,15 +763,15 @@ QC_MPS = ["Shopee", "TikTok", "Lazada", "Zalora", "Shopify", "Other"]
 QC_NAME_RULES = [("Shopee", ("shopee", "mass_update", "basic_info", "media_info", "sales_info")), ("TikTok", ("tiktok", "batchedit")),
                  ("Lazada", ("lazada", "pricestock")), ("Zalora", ("zalora", "sellerstock", "sellerstatus")),
                  ("Shopify", ("shopify", "products_export", "d2c"))]
-GREEN = {"Available", "Pass", "Frame Available"}
-AMBER = {"Pending Verification"}
-RED = {"Missing", "Broken", "Not Available", "Fail", "Frame Missing", "Master Not Available",
-       "Frame Missing – Link Not Accessible", "SKU Not Found"}
-FILL = {"g": "C6EFCE", "r": "FFC7CE", "a": "FFEB9C"}
+FILL = {"g": "C6EFCE", "r": "FFC7CE", "o": "F4B183", "y": "FFF2A8"}
 
 def qc_color(v):
     v = str(v)
-    return "g" if v in GREEN else "a" if v in AMBER else "r" if v in RED else None
+    if v in {"Frame Available", "Frame Present", "Available", "Accessible"}: return "g"
+    if v in {"Pending Verification", "Cannot Verify"}: return "y"
+    if v == "Frame Missing – Link Not Accessible" or v == "Not Accessible" or v.startswith("Partially Accessible"): return "o"
+    if v in {"Frame Missing", "Master Not Available", "Not Available", "SKU Not Found", "No Image Link"}: return "r"
+    return None
 
 def qc_detect_mp(name, cols):
     n = name.lower()
@@ -832,7 +832,7 @@ def qc_excel(sheets, summary, extra):
             for c in ws[1]:
                 c.font = Font(bold=True)
                 ws.column_dimensions[c.column_letter].width = 46 if "URL" in str(c.value) or "Comment" in str(c.value) else 22
-            for col in ("Frame Image Status", "Master Image Status", "Final QC Status", "QC Comments"):
+            for col in ("Image Accessibility", "Frame Validation Status", "Master Image Status", "QC Comments"):
                 if col in heads:
                     for row in ws.iter_rows(min_row=2, min_col=heads[col], max_col=heads[col]):
                         k = qc_color(row[0].value)
@@ -932,6 +932,8 @@ def qc_compute(cfgs, master, frames, fsig, tol, workers):
         prog.empty()
     info = {u: cache[(fsig, u)] for u in urls}
 
+    detail = []
+
     def judge(mp, d, k):
         us = d["urls"]
         ok = [u for u in us if info[u]["loaded"]]
@@ -953,10 +955,26 @@ def qc_compute(cfgs, master, frames, fsig, tol, workers):
         elif ms == "Available": cm, fin = "Frame Missing", "Fail"
         elif ms == "Not Available": cm, fin = "Master Not Available", "Fail"
         else: cm, fin = "Pending Verification", "Pending Verification"
+        if not us: acc = "No Image Link"
+        elif not bad: acc = "Accessible"
+        elif not ok: acc = "Not Accessible"
+        else: acc = f"Partially Accessible ({len(ok)}/{len(us)})"
+        if fr: fvs = "Frame Present"
+        elif not us: fvs = "Frame Missing"
+        elif not ok or not frames: fvs = "Cannot Verify"
+        else: fvs = "Frame Missing"
+        for u in us:
+            sc = info[u]["score"]
+            detail.append({"Marketplace": mp, "SKU": d["sku"], "PID": d["pid"], "Image URL": u,
+                           "Image Accessibility": "Accessible" if info[u]["loaded"] else "Not Accessible",
+                           "Frame difference": None if sc is None else round(sc, 1),
+                           "Frame Validation Status": "Frame Present" if u in fr else (
+                               "Cannot Verify" if (not info[u]["loaded"] or not frames) else "Frame Missing"),
+                           "Source file": d["file"]})
         return {"Marketplace": mp, "SKU": d["sku"], "Product Name": d["name"],
-                "Frame Image URL": (fr[0] if fr else (us[0] if us else "")),
-                "Frame Image Status": fs, "Master Image Status": ms,
-                "Final QC Status": fin, "QC Comments": cm,
+                "Image URL": (fr[0] if fr else (us[0] if us else "")),
+                "Image Accessibility": acc, "Frame Validation Status": fvs,
+                "Master Image Status": ms, "QC Comments": cm,
                 "PID": d["pid"], "Images checked": len(us), "Images with frame": len(fr),
                 "Broken links": "\n".join(bad), "Source file": d["file"]}
 
@@ -967,11 +985,11 @@ def qc_compute(cfgs, master, frames, fsig, tol, workers):
         sheets[mp] = pd.DataFrame(r_)
         seen |= set(recs.get(mp, {}))
     cats = {"Frame Available": "Frame Available", "Frame Missing": "Frame Missing",
-            "Master Not Available": "Master Not Available", "Frame Missing – Link Not Accessible": "Broken Link",
+            "Master Not Available": "Master Not Available", "Frame Missing – Link Not Accessible": "Broken Image Links",
             "Pending Verification": "Pending Verification", "SKU Not Found": "SKU Not Found"}
     srows = []
     for mp, d in sheets.items():
-        r_ = {"Marketplace": mp, "Total SKU": len(d)}
+        r_ = {"Marketplace": mp, "Total SKUs checked": len(d)}
         for cm, lab in cats.items():
             r_[lab] = int((d["QC Comments"] == cm).sum())
         srows.append(r_)
@@ -982,6 +1000,7 @@ def qc_compute(cfgs, master, frames, fsig, tol, workers):
         summ = pd.concat([summ, pd.DataFrame([tot])], ignore_index=True)
     out_sheets = dict(sheets)
     out_sheets["All Marketplaces"] = pd.concat(sheets.values(), ignore_index=True) if sheets else pd.DataFrame()
+    out_sheets["Image Detail"] = pd.DataFrame(detail)
     extra = None
     if master is not None:
         miss = [str(x).strip() for x in master["df"][master["sku"]] if str(x).strip() and key(x) not in seen]
@@ -1092,9 +1111,13 @@ def render_qc():
             f_ = st.multiselect("QC Comments", sorted(d["QC Comments"].unique()),
                                 default=sorted(d["QC Comments"].unique()), key="qc_flt")
             d = d[d["QC Comments"].isin(f_)]
-            cols_ = ["Frame Image Status", "Master Image Status", "Final QC Status", "QC Comments"]
+            cols_ = ["Image Accessibility", "Frame Validation Status", "Master Image Status", "QC Comments"]
             st.dataframe(d.style.apply(lambda col: [
                 f"background-color: #{FILL[qc_color(v)]}; color: #000" if qc_color(v) else "" for v in col], subset=cols_))
+            if "Image URL" in d.columns and st.checkbox("Show image previews for visual check (first 12 rows)", key="qc_prev"):
+                cols_prev = st.columns(4)
+                for i_, (_, r_) in enumerate(d[d["Image URL"] != ""].head(12).iterrows()):
+                    cols_prev[i_ % 4].image(r_["Image URL"], caption=f'{r_["SKU"]}: {r_["QC Comments"]}')
         if out["extra"] is not None and len(out["extra"]):
             with st.expander(f"{len(out['extra'])} master SKUs not found in any uploaded file"):
                 st.dataframe(out["extra"])
